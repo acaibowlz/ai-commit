@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# set -Eeuo pipefail
-# trap 's=$?; echo "💥 Error on line $LINENO (exit $s)"; exit $s' ERR
 
 # ============================================================
 # 1) CONFIG FILE CREATION (with defaults)
@@ -53,14 +51,13 @@ fi
 # ============================================================
 MODEL="${MODEL:-gpt-4o-mini}"
 API_URL="${API_URL:-https://api.openai.com/v1/chat/completions}"
-N_CANDIDATES="${N_CANDIDATES:-3}"
+N_CANDIDATES="${N_CANDIDATES:-5}"
 MAX_DIFF_CHARS="${MAX_DIFF_CHARS:-20000}"
 COMMIT_AFTER_PICK="${COMMIT_AFTER_PICK:-true}"
 
 # ============================================================
 # MAIN LOGIC
 # ============================================================
-
 if git diff --staged --quiet; then
   echo "⚠️ No staged changes found — stage files first (git add ...)"
   exit 2
@@ -76,7 +73,6 @@ fi
 
 REPO_NAME="$(basename "$(git rev-parse --show-toplevel)")"
 
-# Prompts
 SYS_PROMPT="$(
   cat <<'EOF'
 You are a helpful assistant that writes excellent Conventional Commits.
@@ -88,7 +84,6 @@ Follow these strict rules:
 - Use a concise, imperative subject. 72 chars or less.
 - If breaking, add an exclamation after scope or type, e.g. feat!: or feat(api)!:
 - Choose practical scopes derived from the code (e.g., api, cli, config, deps, ui).
-- Generate diverse, non-redundant options (clear tradeoffs).
 IMPORTANT: Do NOT wrap your response in code fences.
 EOF
 )"
