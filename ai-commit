@@ -1,37 +1,72 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# set -Eeuo pipefail
+# trap 's=$?; echo "💥 Error on line $LINENO (exit $s)"; exit $s' ERR
 
-# --- config ---------------------------------------------------------------
-# Requires: git, curl, jq, gum
-# LLM provider: OpenAI-compatible Chat Completions API (no streaming)
-: "${OPENAI_API_KEY:?Set OPENAI_API_KEY in your env}"
-MODEL="${MODEL:-gpt-4o-mini}" # change if you like
+# ============================================================
+# 1) CONFIG FILE CREATION (with defaults)
+# ============================================================
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ai-commit"
+CONFIG_FILE="$CONFIG_DIR/config"
+mkdir -p "$CONFIG_DIR"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  cat >"$CONFIG_FILE" <<'EOF'
+OPENAI_API_KEY=""
+MODEL="${MODEL:-gpt-4o-mini}"
 API_URL="${API_URL:-https://api.openai.com/v1/chat/completions}"
+N_CANDIDATES="${N_CANDIDATES:-5}"
+MAX_DIFF_CHARS="${MAX_DIFF_CHARS:-20000}"
+COMMIT_AFTER_PICK="${COMMIT_AFTER_PICK:-true}"
+EOF
+  echo "🆕 Initialized config at $CONFIG_FILE"
+fi
 
-# Behavior
-N_CANDIDATES="${N_CANDIDATES:-8}"               # how many suggestions to request
-MAX_DIFF_CHARS="${MAX_DIFF_CHARS:-20000}"       # cap prompt size (chars)
-COMMIT_AFTER_PICK="${COMMIT_AFTER_PICK:-false}" # set true to auto-commit after selection
-# -------------------------------------------------------------------------
-
-# Ensure prerequisites
+# ============================================================
+# 2) CHECK DEPENDENCIES
+# ============================================================
 for dep in git curl jq gum; do
   command -v "$dep" >/dev/null 2>&1 || {
-    echo "Missing dependency: $dep" >&2
+    echo "❌ Missing dependency: $dep"
     exit 1
   }
 done
 
-# Ensure there are staged changes (we commit what’s staged)
+# ============================================================
+# 3) LOAD CONFIG AND PROMPT FOR API KEY
+# ============================================================
+# shellcheck source=/dev/null
+source "$CONFIG_FILE" || true
+
+if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+  OPENAI_API_KEY="$(gum input --password --header "🔑 Enter your OpenAI API key" --header.foreground="#FFFFFF")"
+  if [[ -z "$OPENAI_API_KEY" ]]; then
+    printf "\033[1A\033[2K"
+    echo "❌ No API key entered"
+    exit 1
+  fi
+  sed -i.bak "s|^OPENAI_API_KEY=.*|OPENAI_API_KEY=\"$OPENAI_API_KEY\"|" "$CONFIG_FILE"
+  echo "✅ Saved API key to $CONFIG_FILE"
+fi
+
+# ============================================================
+# 4) LOAD SETTINGS
+# ============================================================
+MODEL="${MODEL:-gpt-4o-mini}"
+API_URL="${API_URL:-https://api.openai.com/v1/chat/completions}"
+N_CANDIDATES="${N_CANDIDATES:-3}"
+MAX_DIFF_CHARS="${MAX_DIFF_CHARS:-20000}"
+COMMIT_AFTER_PICK="${COMMIT_AFTER_PICK:-true}"
+
+# ============================================================
+# MAIN LOGIC
+# ============================================================
+
 if git diff --staged --quiet; then
-  echo "No staged changes found."
-  echo "Tip: stage files with: git add <files>"
+  echo "⚠️ No staged changes found — stage files first (git add ...)"
   exit 2
 fi
 
-# Collect diff (staged only)
 DIFF="$(git diff --staged)"
-# Truncate overly large diffs to keep prompt small
 if ((${#DIFF} > MAX_DIFF_CHARS)); then
   DIFF="${DIFF:0:MAX_DIFF_CHARS}"
   DIFF="${DIFF}
@@ -39,10 +74,9 @@ if ((${#DIFF} > MAX_DIFF_CHARS)); then
 [...diff truncated for prompt size...]"
 fi
 
-# Derive repo name
 REPO_NAME="$(basename "$(git rev-parse --show-toplevel)")"
 
-# Use Option B: cat heredocs instead of read -r -d ''
+# Prompts
 SYS_PROMPT="$(
   cat <<'EOF'
 You are a helpful assistant that writes excellent Conventional Commits.
@@ -55,6 +89,7 @@ Follow these strict rules:
 - If breaking, add an exclamation after scope or type, e.g. feat!: or feat(api)!:
 - Choose practical scopes derived from the code (e.g., api, cli, config, deps, ui).
 - Generate diverse, non-redundant options (clear tradeoffs).
+IMPORTANT: Do NOT wrap your response in code fences.
 EOF
 )"
 
@@ -70,6 +105,7 @@ ${DIFF}
 EOF
 )"
 
+# Payload
 PAYLOAD="$(
   jq -n \
     --arg model "$MODEL" \
@@ -86,35 +122,27 @@ PAYLOAD="$(
    }'
 )"
 
-# Temporary files
 TMP_DIR="$(mktemp -d)"
 RESP_RAW="$TMP_DIR/resp.json"
 LIST_JSON="$TMP_DIR/list.json"
 
-# Show spinner *while* the request runs (no streaming)
+# Spinner + LLM call
 gum spin --title "Generating commit messages..." --show-output -- \
-  bash -c 'curl -sS -X POST "'"$API_URL"'" \
-    -H "Authorization: Bearer '"$OPENAI_API_KEY"'" \
-    -H "Content-Type: application/json" \
-    -d '"$PAYLOAD"' > "'"$RESP_RAW"'"'
+  curl -sS -X POST "$API_URL" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" \
+  -o "$RESP_RAW"
 
-# Extract the assistant content and ensure it's a JSON array
+# Parse response
 CONTENT="$(jq -r '.choices[0].message.content // empty' "$RESP_RAW")"
-
 if [[ -z "$CONTENT" ]]; then
-  echo "LLM returned an empty response or an unexpected shape:" >&2
+  echo "⚠️  LLM returned empty or invalid response"
   cat "$RESP_RAW" >&2 || true
   exit 3
 fi
 
-# Try to parse as JSON array
-if ! jq -e . >/dev/null 2>&1 <<<"$CONTENT"; then
-  echo "LLM content was not valid JSON. Raw content below:" >&2
-  echo "$CONTENT" >&2
-  exit 4
-fi
-
-# Ensure array and flatten to unique non-empty strings
+# Normalize suggestions
 jq -r '
   if type=="array" then . else empty end
   | map(tostring | gsub("\n"; " ") | gsub("\\s+";" ") | sub("^\\s+|\\s+$";""))
@@ -123,26 +151,32 @@ jq -r '
 ' <<<"$CONTENT" >"$LIST_JSON"
 
 if [[ ! -s "$LIST_JSON" ]]; then
-  echo "No candidates produced after parsing:" >&2
+  echo "⚠️  No valid suggestions found"
   echo "$CONTENT" >&2
   exit 5
 fi
 
-# Present choices with gum
-CHOICE="$(jq -r '.[]' "$LIST_JSON" | gum choose --no-limit --limit 1 --header "Pick a commit message")" || {
-  echo "Selection cancelled."
+CHOICE="$(jq -r '.[]' "$LIST_JSON" | gum choose --header "📝 Pick a commit message")"
+STATUS=$?
+
+if ((STATUS == 130)); then
+  echo "🚫 Selection cancelled"
   exit 0
-}
+elif [[ -z "$CHOICE" ]]; then
+  printf "\033[1A\033[2K"
+  echo "🚫 No message selected"
+  exit 0
+fi
 
 echo
-echo "Selected:"
+echo "✨ Selected:"
 echo "  $CHOICE"
 echo
 
 if [[ "$COMMIT_AFTER_PICK" == "true" ]]; then
   git commit -m "$CHOICE"
-  echo "Committed with the selected message."
+  echo "✅ Committed with the selected message"
 else
-  echo "Tip: to commit now, run:"
+  echo "💡 To commit now, run:"
   echo "  git commit -m \"$CHOICE\""
 fi
