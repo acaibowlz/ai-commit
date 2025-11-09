@@ -58,6 +58,12 @@ COMMIT_AFTER_PICK="${COMMIT_AFTER_PICK:-true}"
 # ============================================================
 # MAIN LOGIC
 # ============================================================
+# Check if current directory is a git repo
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "⚠️  Not a git repository — please run this inside a Git project"
+  exit 1
+fi
+
 if git diff --staged --quiet; then
   echo "⚠️ No staged changes found — stage files first (git add ...)"
   exit 2
