@@ -4,7 +4,7 @@
 
 ## Features
 
-![ai-commit](https://raw.githubusercontent.com/hengtseChou/ai-commit/refs/heads/main/.github/assets/screenshot-1.png)
+![ai-commit](https://raw.githubusercontent.com/acaibowlz/ai-commit/refs/heads/main/.github/assets/screenshot-1.png)
 
 - **Automated Commit Messages**: Generates commit messages in the Conventional Commits format.
 - **Customizable**: Choose from your favorite model provider.
